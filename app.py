@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +23,11 @@ from triage import TriageError, run_triage
 EXAMPLES_PATH = Path(__file__).parent / "examples.json"
 CUSTOM_OPTION = "Custom input (calls Gemini)"
 
+MAX_CALLS_PER_SESSION = 5
+COOLDOWN_SECONDS = 10
+MAX_GLOBAL_CALLS_PER_HOUR = 30
+GLOBAL_WINDOW_SECONDS = 3600
+
 
 @st.cache_data
 def load_examples() -> list[dict[str, Any]]:
@@ -27,6 +35,58 @@ def load_examples() -> list[dict[str, Any]]:
     for item in raw:
         TriageResult.model_validate(item["result"])
     return raw
+
+
+@st.cache_resource
+def get_global_rate_state() -> dict[str, Any]:
+    """Process-wide in-memory call timestamps shared across browser sessions."""
+    return {"lock": threading.Lock(), "timestamps": []}
+
+
+def check_and_record_quota(
+    *,
+    session_calls: int,
+    last_call_ts: float | None,
+    global_timestamps: list[float],
+    now: float,
+    max_session_calls: int = MAX_CALLS_PER_SESSION,
+    cooldown_seconds: int = COOLDOWN_SECONDS,
+    max_global_calls_per_hour: int = MAX_GLOBAL_CALLS_PER_HOUR,
+    global_window_seconds: int = GLOBAL_WINDOW_SECONDS,
+) -> tuple[bool, str | None]:
+    """Prune expired global timestamps and check session/cooldown/hourly caps.
+
+    Appends `now` to `global_timestamps` only when allowed.
+    """
+    cutoff = now - global_window_seconds
+    global_timestamps[:] = [ts for ts in global_timestamps if ts > cutoff]
+
+    if session_calls >= max_session_calls:
+        return (
+            False,
+            f"You have reached the {max_session_calls} live-call limit for this session. "
+            "Saved examples still work without calling the model.",
+        )
+
+    if last_call_ts is not None:
+        elapsed = now - last_call_ts
+        if elapsed < cooldown_seconds:
+            wait_for = max(1, math.ceil(cooldown_seconds - elapsed))
+            return (
+                False,
+                f"Please wait {wait_for} second{'s' if wait_for != 1 else ''} "
+                "before running another live check.",
+            )
+
+    if len(global_timestamps) >= max_global_calls_per_hour:
+        return (
+            False,
+            "This public demo has reached its hourly live-call limit "
+            f"({max_global_calls_per_hour}/hour). Saved examples still work — please try again later.",
+        )
+
+    global_timestamps.append(now)
+    return True, None
 
 
 def render_result(result: TriageResult, *, source_label: str) -> None:
@@ -82,6 +142,11 @@ def main() -> None:
         "Independent demo, not a Ubisar product. Do not paste confidential information."
     )
 
+    st.session_state.setdefault("live_calls", 0)
+    st.session_state.setdefault("last_call_ts", None)
+    st.session_state.setdefault("last_live_problem", None)
+    st.session_state.setdefault("last_live_result", None)
+
     examples = load_examples()
     example_map = {item["title"]: item for item in examples}
     choice = st.selectbox(
@@ -109,11 +174,19 @@ def main() -> None:
         ),
         height=150,
     )
-    trimmed_len = len(problem.strip())
-    st.caption(
-        f"{trimmed_len} / {MAX_PROBLEM_LEN} characters (after trimming). "
-        f"Under {MIN_PROBLEM_LEN} returns needs_info without calling the model."
-    )
+    trimmed = problem.strip()
+    trimmed_len = len(trimmed)
+    quota_caption = st.empty()
+
+    def update_quota_caption() -> None:
+        remaining = max(0, MAX_CALLS_PER_SESSION - st.session_state["live_calls"])
+        quota_caption.caption(
+            f"{trimmed_len} / {MAX_PROBLEM_LEN} characters (after trimming). "
+            f"Under {MIN_PROBLEM_LEN} returns needs_info without calling the model. "
+            f"Live calls left this session: {remaining} / {MAX_CALLS_PER_SESSION}."
+        )
+
+    update_quota_caption()
 
     if st.button("Triage problem", type="primary"):
         if trimmed_len > MAX_PROBLEM_LEN:
@@ -132,6 +205,33 @@ def main() -> None:
             )
             return
 
+        if (
+            st.session_state["last_live_problem"] == trimmed
+            and st.session_state["last_live_result"] is not None
+        ):
+            render_result(
+                st.session_state["last_live_result"],
+                source_label="Reused result from this session (no extra model call).",
+            )
+            return
+
+        now = time.monotonic()
+        global_state = get_global_rate_state()
+        with global_state["lock"]:
+            allowed, limit_message = check_and_record_quota(
+                session_calls=st.session_state["live_calls"],
+                last_call_ts=st.session_state["last_call_ts"],
+                global_timestamps=global_state["timestamps"],
+                now=now,
+            )
+        if not allowed:
+            st.error(limit_message or "Live-call limit reached. Please try again later.")
+            return
+
+        st.session_state["live_calls"] += 1
+        st.session_state["last_call_ts"] = now
+        update_quota_caption()
+
         try:
             with st.spinner("Generating draft recommendation..."):
                 result = run_triage(problem)
@@ -142,6 +242,8 @@ def main() -> None:
             st.error(str(exc))
             return
 
+        st.session_state["last_live_problem"] = trimmed
+        st.session_state["last_live_result"] = result
         render_result(result, source_label="Live Gemini output (Pydantic-validated).")
 
 

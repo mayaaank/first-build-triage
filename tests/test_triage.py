@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from app import check_and_record_quota  # noqa: E402
 from schema import (  # noqa: E402
     FIXED_SHORT_INPUT_QUESTIONS,
     MAX_PROBLEM_LEN,
@@ -20,7 +21,15 @@ from schema import (  # noqa: E402
     TriageResult,
     normalize_problem,
 )
-from triage import DEFAULT_MODEL_NAME, TriageError, get_config, run_triage  # noqa: E402
+from triage import (  # noqa: E402
+    DEFAULT_MODEL_NAME,
+    MAX_OUTPUT_TOKENS,
+    TriageError,
+    _classify_call_error,
+    call_gemini,
+    get_config,
+    run_triage,
+)
 
 VALID_PROBLEM = (
     "Every Friday our operations assistant downloads three vendor spreadsheets, "
@@ -253,3 +262,111 @@ def test_get_config_reads_env_and_defaults_model(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("MODEL_NAME", "custom-model-name")
     _, model = get_config()
     assert model == "custom-model-name"
+
+
+def test_quota_allows_then_blocks_cooldown_session_and_global_hour() -> None:
+    timestamps: list[float] = []
+
+    allowed, msg = check_and_record_quota(
+        session_calls=0,
+        last_call_ts=None,
+        global_timestamps=timestamps,
+        now=100.0,
+        max_session_calls=2,
+        cooldown_seconds=10,
+        max_global_calls_per_hour=2,
+    )
+    assert allowed is True and msg is None
+    assert timestamps == [100.0]
+
+    # Cooldown block
+    allowed, msg = check_and_record_quota(
+        session_calls=1,
+        last_call_ts=100.0,
+        global_timestamps=timestamps,
+        now=104.0,
+        max_session_calls=2,
+        cooldown_seconds=10,
+        max_global_calls_per_hour=2,
+    )
+    assert allowed is False and msg is not None and "wait 6 seconds" in msg
+    assert timestamps == [100.0]
+
+    # Session cap block
+    allowed, msg = check_and_record_quota(
+        session_calls=2,
+        last_call_ts=100.0,
+        global_timestamps=timestamps,
+        now=200.0,
+        max_session_calls=2,
+        cooldown_seconds=10,
+        max_global_calls_per_hour=2,
+    )
+    assert allowed is False and msg is not None and "2 live-call limit" in msg
+
+    # Global hourly cap block (fresh session)
+    timestamps[:] = [100.0, 200.0]
+    allowed, msg = check_and_record_quota(
+        session_calls=0,
+        last_call_ts=None,
+        global_timestamps=timestamps,
+        now=300.0,
+        max_session_calls=5,
+        cooldown_seconds=10,
+        max_global_calls_per_hour=2,
+    )
+    assert allowed is False and msg is not None and "2/hour" in msg
+
+    # Old timestamps expire after 1 hour
+    allowed, msg = check_and_record_quota(
+        session_calls=0,
+        last_call_ts=None,
+        global_timestamps=timestamps,
+        now=3801.0,
+        max_session_calls=5,
+        cooldown_seconds=10,
+        max_global_calls_per_hour=2,
+    )
+    assert allowed is True and msg is None
+    assert timestamps == [3801.0]
+
+
+def test_call_gemini_sets_max_output_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    class FakeModels:
+        def generate_content(self, **kwargs):
+            captured.update(kwargs)
+
+            class Resp:
+                text = json.dumps(VALID_OK_PAYLOAD)
+
+            return Resp()
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            self.models = FakeModels()
+
+    monkeypatch.setattr("triage.genai.Client", FakeClient)
+    out = call_gemini("hello", "fake-key", DEFAULT_MODEL_NAME)
+    assert out
+    assert captured["config"].max_output_tokens == MAX_OUTPUT_TOKENS
+
+
+@pytest.mark.parametrize(
+    "exc,expected_fragment",
+    [
+        (TimeoutError("deadline"), "timed out"),
+        (RuntimeError("403 PERMISSION_DENIED API_KEY_INVALID secret-xyz"), "401/403"),
+        (RuntimeError("404 NOT_FOUND model not found"), "404"),
+        (RuntimeError("429 RESOURCE_EXHAUSTED quota exceeded"), "429"),
+        (RuntimeError("503 UNAVAILABLE overloaded"), "503"),
+        (RuntimeError("unknown boom secret-xyz"), "failed or timed out"),
+    ],
+)
+def test_classify_call_error_returns_safe_plain_message(
+    exc: Exception, expected_fragment: str
+) -> None:
+    msg = _classify_call_error(exc)
+    assert expected_fragment in msg
+    assert "secret-xyz" not in msg

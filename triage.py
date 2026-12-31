@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -19,7 +20,9 @@ from schema import (
 
 DEFAULT_MODEL_NAME = "gemini-3.5-flash-lite"
 REQUEST_TIMEOUT_SECONDS = 30
+MAX_OUTPUT_TOKENS = 1024
 MAX_ATTEMPTS = 2
+RETRY_BACKOFF_SECONDS = 1.5
 
 SYSTEM_PROMPT = """You are a practical operations analyst creating a draft first-build recommendation for a human reviewer.
 
@@ -113,6 +116,7 @@ def call_gemini(
             system_instruction=SYSTEM_PROMPT,
             response_mime_type="application/json",
             temperature=0.2,
+            max_output_tokens=MAX_OUTPUT_TOKENS,
         ),
     )
     text = getattr(response, "text", None)
@@ -129,6 +133,27 @@ def _build_retry_prompt(problem: str, error_detail: str) -> str:
         "Return ONLY valid JSON matching the exact schema, with no extra keys, "
         "no markdown fences, and no invented savings, costs, or timelines."
     )
+
+
+def _classify_call_error(exc: Exception) -> str:
+    """Map an API/network exception to a plain, secret-free user error message."""
+    if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
+        return "The model request timed out after retrying once. Please try again."
+
+    status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    text = f"{type(exc).__name__} {exc}".lower()
+
+    if status_code in (401, 403) or "api_key_invalid" in text or "api key not valid" in text or "permission_denied" in text or "unauthenticated" in text:
+        return "The server's Gemini API key was rejected (401/403). Check GEMINI_API_KEY in deployment secrets."
+    if status_code == 404 or "not_found" in text or "model not found" in text:
+        return "The configured Gemini model was not found (404). Check MODEL_NAME in deployment secrets."
+    if status_code == 429 or "resource_exhausted" in text or "rate limit" in text or "quota" in text:
+        return "The Gemini API rate limit or quota was reached (429). Please try again later."
+    if status_code == 503 or "unavailable" in text or "overloaded" in text:
+        return "The Gemini model is temporarily overloaded (503). Please try again in a moment."
+    if "timed out" in text or "timeout" in text or "deadline_exceeded" in text:
+        return "The model request timed out after retrying once. Please try again."
+    return "The model request failed or timed out after retrying once. Please try again."
 
 
 def run_triage_with_raw(
@@ -161,6 +186,7 @@ def run_triage_with_raw(
 
     prompt = f"Business problem:\n{cleaned}"
     last_validation_note: str | None = None
+    last_call_error: Exception | None = None
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
@@ -172,12 +198,18 @@ def run_triage_with_raw(
                 f"{'.'.join(str(p) for p in err['loc']) or 'root'}: {err['msg']}"
                 for err in exc.errors()[:4]
             )
+            last_call_error = None
             prompt = _build_retry_prompt(cleaned, last_validation_note)
-        except Exception:
+        except Exception as exc:
             last_validation_note = "call_failed"
+            last_call_error = exc
             prompt = f"Business problem:\n{cleaned}"
+            if attempt < MAX_ATTEMPTS and model_caller is None:
+                time.sleep(RETRY_BACKOFF_SECONDS)
 
     if last_validation_note == "call_failed":
+        if last_call_error is not None:
+            raise TriageError(_classify_call_error(last_call_error))
         raise TriageError(
             "The model request failed or timed out after retrying once. Please try again."
         )
