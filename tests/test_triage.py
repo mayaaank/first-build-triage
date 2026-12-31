@@ -1,0 +1,255 @@
+"""Unit tests for input checks, Pydantic schema rules, examples, and retry logic."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from schema import (  # noqa: E402
+    FIXED_SHORT_INPUT_QUESTIONS,
+    MAX_PROBLEM_LEN,
+    InputTooLongError,
+    TriageResult,
+    normalize_problem,
+)
+from triage import DEFAULT_MODEL_NAME, TriageError, get_config, run_triage  # noqa: E402
+
+VALID_PROBLEM = (
+    "Every Friday our operations assistant downloads three vendor spreadsheets, "
+    "merges them by hand, checks for missing prices, and emails a summary sheet "
+    "to the purchasing lead for approval."
+)
+
+VALID_OK_PAYLOAD = {
+    "status": "ok",
+    "steps": [
+        "Download three vendor spreadsheets each Friday.",
+        "Merge the three files manually into one sheet.",
+        "Scan rows for missing prices.",
+        "Email the summary sheet to the purchasing lead.",
+    ],
+    "bottleneck": "Manual merging and price checking across three separate spreadsheets.",
+    "first_build": "Non-AI fix: use one Excel workbook with Power Query or lookup formulas and conditional formatting for blank prices.",
+    "scores": {
+        "value": {"score": 4, "reason": "Removes repeated manual spreadsheet merging."},
+        "feasibility": {"score": 5, "reason": "Standard spreadsheet features cover this directly."},
+        "data": {"score": 4, "reason": "Vendor inputs already arrive in spreadsheets."},
+        "adoption": {"score": 4, "reason": "Uses the same spreadsheet workflow the team knows."},
+        "speed": {"score": 4, "reason": "No new integrations needed for a first draft."},
+    },
+    "assumptions": ["All three vendor sheets share a common item identifier."],
+    "questions": [
+        "Do the three vendor sheets share one consistent SKU column?",
+        "How often do vendor column headers change?",
+        "Who owns fixing missing prices before purchasing approves?",
+    ],
+}
+
+VALID_NEEDS_INFO_PAYLOAD = {
+    "status": "needs_info",
+    "steps": [],
+    "bottleneck": None,
+    "first_build": None,
+    "scores": None,
+    "assumptions": [],
+    "questions": [
+        "Which exact task repeats and who performs it?",
+        "Where does the handoff stall or require rework?",
+        "Which tools or files hold the inputs today?",
+    ],
+}
+
+
+def test_short_input_returns_needs_info_without_model_call() -> None:
+    calls: list[str] = []
+
+    def fake_model(prompt: str, api_key: str, model_name: str, timeout: int) -> str:
+        calls.append(prompt)
+        return json.dumps(VALID_OK_PAYLOAD)
+
+    result = run_triage("   our work is slow   ", model_caller=fake_model)
+
+    assert calls == []
+    assert result.status == "needs_info"
+    assert result.steps == []
+    assert result.bottleneck is None
+    assert result.first_build is None
+    assert result.scores is None
+    assert result.questions == list(FIXED_SHORT_INPUT_QUESTIONS)
+
+
+def test_input_at_max_length_is_allowed() -> None:
+    text = "a" * MAX_PROBLEM_LEN
+    assert normalize_problem(f"  {text}  ") == text
+
+
+def test_input_over_max_length_raises_without_model_call() -> None:
+    calls: list[str] = []
+
+    def fake_model(prompt: str, api_key: str, model_name: str, timeout: int) -> str:
+        calls.append(prompt)
+        return json.dumps(VALID_OK_PAYLOAD)
+
+    with pytest.raises(InputTooLongError):
+        run_triage("x" * (MAX_PROBLEM_LEN + 1), model_caller=fake_model)
+
+    assert calls == []
+
+
+def test_valid_ok_response_parses() -> None:
+    result = run_triage(
+        VALID_PROBLEM,
+        model_caller=lambda *_: json.dumps(VALID_OK_PAYLOAD),
+    )
+    assert result.status == "ok"
+    assert len(result.steps) == 4
+    assert len(result.questions) == 3
+    assert result.scores is not None
+    assert result.scores.feasibility.score == 5
+
+
+def test_valid_needs_info_from_model_parses() -> None:
+    result = run_triage(
+        VALID_PROBLEM,
+        model_caller=lambda *_: json.dumps(VALID_NEEDS_INFO_PAYLOAD),
+    )
+    assert result.status == "needs_info"
+    assert result.steps == []
+    assert result.scores is None
+    assert len(result.questions) == 3
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        lambda d: d.update(steps=["one", "two"]),  # fewer than 3 steps
+        lambda d: d.update(steps=[f"s{i}" for i in range(8)]),  # more than 7 steps
+        lambda d: d.update(bottleneck=None),
+        lambda d: d.update(first_build=None),
+        lambda d: d.update(scores=None),
+        lambda d: d.update(questions=["q1", "q2"]),  # must be 3
+        lambda d: d.update(questions=["q1", "q2", "q3", "q4"]),  # must be 3
+        lambda d: d.update(extra_field="nope"),  # extra forbidden
+        lambda d: d["scores"]["value"].update(score=6),  # out of range
+        lambda d: d["scores"]["value"].update(score=0),  # out of range
+    ],
+)
+def test_ok_cross_field_validation_rejects_bad_payloads(mutator) -> None:
+    bad = json.loads(json.dumps(VALID_OK_PAYLOAD))
+    mutator(bad)
+    with pytest.raises(ValidationError):
+        TriageResult.model_validate(bad)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("steps", ["unexpected step"]),
+        ("bottleneck", "should be null"),
+        ("first_build", "should be null"),
+        ("scores", VALID_OK_PAYLOAD["scores"]),
+    ],
+)
+def test_needs_info_rejects_populated_ok_fields(field: str, value: object) -> None:
+    bad = json.loads(json.dumps(VALID_NEEDS_INFO_PAYLOAD))
+    bad[field] = value
+    with pytest.raises(ValidationError):
+        TriageResult.model_validate(bad)
+
+
+def test_retry_once_recovers_from_invalid_json() -> None:
+    prompts: list[str] = []
+    responses = iter(["not valid json", json.dumps(VALID_OK_PAYLOAD)])
+
+    def fake_model(prompt: str, api_key: str, model_name: str, timeout: int) -> str:
+        prompts.append(prompt)
+        return next(responses)
+
+    result = run_triage(VALID_PROBLEM, model_caller=fake_model)
+
+    assert len(prompts) == 2
+    assert "Validation error" in prompts[1]
+    assert result.status == "ok"
+
+
+def test_retry_once_recovers_from_model_exception() -> None:
+    attempts = 0
+
+    def fake_model(prompt: str, api_key: str, model_name: str, timeout: int) -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise TimeoutError("simulated timeout")
+        return json.dumps(VALID_OK_PAYLOAD)
+
+    result = run_triage(VALID_PROBLEM, model_caller=fake_model)
+
+    assert attempts == 2
+    assert result.status == "ok"
+
+
+def test_two_invalid_outputs_raise_plain_triage_error() -> None:
+    attempts = 0
+
+    def fake_model(prompt: str, api_key: str, model_name: str, timeout: int) -> str:
+        nonlocal attempts
+        attempts += 1
+        return '{"status": "ok"}'
+
+    with pytest.raises(TriageError, match="invalid output after retrying once"):
+        run_triage(VALID_PROBLEM, model_caller=fake_model)
+
+    assert attempts == 2
+
+
+def test_two_call_failures_raise_plain_triage_error_without_secret() -> None:
+    secret_value = "super-secret-value-never-show"
+    attempts = 0
+
+    def fake_model(prompt: str, api_key: str, model_name: str, timeout: int) -> str:
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError(f"boom {secret_value}")
+
+    with pytest.raises(TriageError, match="failed or timed out after retrying once") as exc_info:
+        run_triage(VALID_PROBLEM, model_caller=fake_model, api_key=secret_value)
+
+    assert attempts == 2
+    assert secret_value not in str(exc_info.value)
+
+
+def test_examples_json_matches_schema_and_bounds() -> None:
+    examples_file = ROOT / "examples.json"
+    data = json.loads(examples_file.read_text(encoding="utf-8"))
+
+    assert len(data) == 3
+    for item in data:
+        assert item["id"]
+        assert item["title"]
+        cleaned = normalize_problem(item["problem"])
+        assert len(cleaned) >= 50
+        validated = TriageResult.model_validate(item["result"])
+        assert len(validated.questions) == 3
+
+
+def test_get_config_reads_env_and_defaults_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    import streamlit as st
+
+    monkeypatch.setattr(st, "secrets", {})
+    monkeypatch.setenv("GEMINI_API_KEY", "test-placeholder-key")
+    monkeypatch.delenv("MODEL_NAME", raising=False)
+    key, model = get_config()
+    assert key == "test-placeholder-key"
+    assert model == DEFAULT_MODEL_NAME
+
+    monkeypatch.setenv("MODEL_NAME", "custom-model-name")
+    _, model = get_config()
+    assert model == "custom-model-name"

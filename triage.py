@@ -1,0 +1,205 @@
+"""Prompt definition, Gemini model call, timeout, and retry logic."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from typing import Any
+
+from google import genai
+from google.genai import types
+from pydantic import ValidationError
+
+from schema import (
+    MIN_PROBLEM_LEN,
+    TriageResult,
+    normalize_problem,
+    short_input_needs_info,
+)
+
+DEFAULT_MODEL_NAME = "gemini-3.5-flash-lite"
+REQUEST_TIMEOUT_SECONDS = 30
+MAX_ATTEMPTS = 2
+
+SYSTEM_PROMPT = """You are a practical operations analyst creating a draft first-build recommendation for a human reviewer.
+
+Return JSON ONLY that matches this exact structure (no markdown fences, no extra keys, no prose outside JSON):
+{
+  "status": "ok" | "needs_info",
+  "steps": [string, ...],
+  "bottleneck": string | null,
+  "first_build": string | null,
+  "scores": {
+    "value": {"score": 1-5, "reason": string},
+    "feasibility": {"score": 1-5, "reason": string},
+    "data": {"score": 1-5, "reason": string},
+    "adoption": {"score": 1-5, "reason": string},
+    "speed": {"score": 1-5, "reason": string}
+  } | null,
+  "assumptions": [string, ...],
+  "questions": [string, string, string]
+}
+
+Hard rules:
+- If status is "ok":
+  - "steps" must have 3 to 7 concise steps describing the current workflow.
+  - "bottleneck" and "first_build" must be non-empty strings.
+  - "scores" must include all 5 dimensions (value, feasibility, data, adoption, speed), each with an integer score from 1 to 5 and a brief reason grounded in the input.
+- If the problem is too vague to describe at least 3 concrete workflow steps or recommend a sensible first build:
+  - Set "status" to "needs_info".
+  - Set "steps" to [], "bottleneck" to null, "first_build" to null, "scores" to null.
+- "questions" must ALWAYS contain exactly 3 short, specific questions that would clarify missing details.
+- NEVER invent savings, costs, prices, percentages, ROI, headcount, or delivery timelines that are not explicitly stated in the user input.
+- NEVER state durations (e.g., hours, days, weeks, minutes, "less than a day") or "immediately" in ANY field. For the "speed" score reason, explain what the build depends on instead (such as agreeing on fields, getting sample data, or confirming access).
+- NEVER assume a system can export, import, sync, or integrate unless the user input explicitly states it. If the proposed first build depends on exporting, importing, or integrating with a system, list that dependency explicitly inside "assumptions" AND ask whether it is supported inside "questions".
+- Use hedged wording (for example, "could reduce", "could help catch", "may save effort") instead of definitive claims like "eliminates", "guarantees", or "solves" when describing untested benefits.
+- List EVERY inferred fact or unconfirmed workflow detail inside "assumptions".
+- "first_build" should be the smallest useful draft fix for a human to review. It may be a non-AI fix (template, checklist, shared tracker, spreadsheet formula, or simple rule) when AI is unnecessary.
+"""
+
+
+class TriageError(RuntimeError):
+    """Plain, user-safe error raised when triage cannot produce a valid result."""
+
+
+ModelCaller = Callable[[str, str, str, int], str]
+
+
+def _read_secret(name: str) -> str | None:
+    """Read a config value from Streamlit secrets first, then environment variables."""
+    try:
+        import streamlit as st
+
+        value = st.secrets.get(name)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    except Exception:
+        # Outside Streamlit or when .streamlit/secrets.toml is absent, fall back to env.
+        pass
+
+    env_value = os.environ.get(name)
+    if env_value is not None and env_value.strip():
+        return env_value.strip()
+    return None
+
+
+def get_config() -> tuple[str, str]:
+    """Return (api_key, model_name) without ever printing or embedding the key."""
+    api_key = _read_secret("GEMINI_API_KEY")
+    if not api_key:
+        raise TriageError(
+            "GEMINI_API_KEY is missing. Add it to .streamlit/secrets.toml or environment variables."
+        )
+    model_name = _read_secret("MODEL_NAME") or DEFAULT_MODEL_NAME
+    return api_key, model_name
+
+
+def call_gemini(
+    prompt: str,
+    api_key: str,
+    model_name: str,
+    timeout_seconds: int = REQUEST_TIMEOUT_SECONDS,
+) -> str:
+    """Call Gemini once with JSON response mode and an explicit HTTP timeout."""
+    timeout_ms = max(1, int(timeout_seconds * 1000))
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=timeout_ms),
+    )
+    response: Any = client.models.generate_content(
+        model=model_name,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            response_mime_type="application/json",
+            temperature=0.2,
+        ),
+    )
+    text = getattr(response, "text", None)
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Model returned an empty response.")
+    return text.strip()
+
+
+def _build_retry_prompt(problem: str, error_detail: str) -> str:
+    return (
+        f"Original problem:\n{problem}\n\n"
+        "Your previous response did not satisfy the required JSON schema. "
+        f"Validation error: {error_detail}\n"
+        "Return ONLY valid JSON matching the exact schema, with no extra keys, "
+        "no markdown fences, and no invented savings, costs, or timelines."
+    )
+
+
+def run_triage_with_raw(
+    problem: str,
+    *,
+    model_caller: ModelCaller | None = None,
+    api_key: str | None = None,
+    model_name: str | None = None,
+    timeout_seconds: int = REQUEST_TIMEOUT_SECONDS,
+) -> tuple[TriageResult, str | None, int]:
+    """Run input check, optional model call with one retry, and Pydantic validation.
+
+    Returns (validated_result, raw_model_text_or_None, attempts_used).
+    Raises InputTooLongError if trimmed input exceeds MAX_PROBLEM_LEN.
+    Raises TriageError if config is missing or both model attempts fail.
+    """
+    cleaned = normalize_problem(problem)
+    if len(cleaned) < MIN_PROBLEM_LEN:
+        return short_input_needs_info(), None, 0
+
+    if model_caller is None:
+        cfg_key, cfg_model = get_config()
+        resolved_key = api_key or cfg_key
+        resolved_model = model_name or cfg_model
+        caller: ModelCaller = call_gemini
+    else:
+        resolved_key = api_key or "mock-key"
+        resolved_model = model_name or DEFAULT_MODEL_NAME
+        caller = model_caller
+
+    prompt = f"Business problem:\n{cleaned}"
+    last_validation_note: str | None = None
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            raw_text = caller(prompt, resolved_key, resolved_model, timeout_seconds)
+            parsed = TriageResult.model_validate_json(raw_text)
+            return parsed, raw_text, attempt
+        except ValidationError as exc:
+            last_validation_note = "; ".join(
+                f"{'.'.join(str(p) for p in err['loc']) or 'root'}: {err['msg']}"
+                for err in exc.errors()[:4]
+            )
+            prompt = _build_retry_prompt(cleaned, last_validation_note)
+        except Exception:
+            last_validation_note = "call_failed"
+            prompt = f"Business problem:\n{cleaned}"
+
+    if last_validation_note == "call_failed":
+        raise TriageError(
+            "The model request failed or timed out after retrying once. Please try again."
+        )
+    raise TriageError(
+        "The model returned invalid output after retrying once. Please try again."
+    )
+
+
+def run_triage(
+    problem: str,
+    *,
+    model_caller: ModelCaller | None = None,
+    api_key: str | None = None,
+    model_name: str | None = None,
+    timeout_seconds: int = REQUEST_TIMEOUT_SECONDS,
+) -> TriageResult:
+    """Convenience wrapper returning only the validated TriageResult."""
+    result, _, _ = run_triage_with_raw(
+        problem,
+        model_caller=model_caller,
+        api_key=api_key,
+        model_name=model_name,
+        timeout_seconds=timeout_seconds,
+    )
+    return result

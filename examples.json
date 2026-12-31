@@ -1,0 +1,150 @@
+[
+  {
+    "id": "recruiter-followups",
+    "title": "Recruiter candidate follow-ups",
+    "problem": "Our small recruiting team tracks active candidates across email threads, LinkedIn messages, and a shared spreadsheet. After interviews, recruiters forget who is waiting for feedback or next-step scheduling, so candidates go quiet and hiring managers keep asking for status updates in Slack.",
+    "result": {
+      "status": "ok",
+      "steps": [
+        "Candidates apply or reply across email and LinkedIn messages.",
+        "Recruiters copy key updates manually into a shared spreadsheet.",
+        "Interviewers send feedback separately, often via Slack or email.",
+        "Recruiters scan old threads to figure out who still needs a follow-up.",
+        "Hiring managers ping recruiters in Slack to ask for current status."
+      ],
+      "bottleneck": "Status lives across email, LinkedIn, Slack, and a manual spreadsheet, so overdue follow-ups are only noticed when someone checks or asks.",
+      "first_build": "Non-AI fix: add stage, owner, last-contact date, and next-follow-up date columns to the shared spreadsheet, create a filtered 'Due Today / Overdue' view, and keep three short follow-up email templates ready to copy and send.",
+      "scores": {
+        "value": {
+          "score": 4,
+          "reason": "Could reduce missed candidate follow-ups and repeated status checks from hiring managers."
+        },
+        "feasibility": {
+          "score": 5,
+          "reason": "A filtered spreadsheet view and standard email templates rely only on manual updates and require no integrations or model calls."
+        },
+        "data": {
+          "score": 3,
+          "reason": "Candidate records already sit in a shared sheet, though message threads are split across email, LinkedIn, and Slack."
+        },
+        "adoption": {
+          "score": 4,
+          "reason": "The team already uses a shared spreadsheet and would only need to update two date fields at each handoff."
+        },
+        "speed": {
+          "score": 5,
+          "reason": "Depends mainly on agreeing on stage names, owners, and follow-up template wording before adding columns to the existing sheet."
+        }
+      },
+      "assumptions": [
+        "The team already has edit access to one shared spreadsheet everyone checks.",
+        "Standard follow-up messages cover most post-interview replies without heavy personalization.",
+        "There is no applicant tracking system (ATS) currently enforcing stage transitions."
+      ],
+      "questions": [
+        "Roughly how many active candidates are tracked at one time across the team?",
+        "Who owns updating candidate stage after an interview finishes?",
+        "Is the shared spreadsheet in Google Sheets, Excel, or another tool?"
+      ]
+    }
+  },
+  {
+    "id": "food-distributor-stock",
+    "title": "Food distributor stock report",
+    "problem": "Every morning our operations coordinator exports inventory CSVs from two warehouse systems, copies them into one Excel workbook, matches SKU names by hand because the two files label items differently, and highlights low-stock items before emailing a summary to the purchasing team.",
+    "result": {
+      "status": "ok",
+      "steps": [
+        "Coordinator exports inventory CSV files from two warehouse systems each morning.",
+        "Both CSV exports are pasted manually into a single Excel workbook.",
+        "SKU labels are matched by hand because the two systems name items differently.",
+        "Low-stock items are highlighted manually in the combined sheet.",
+        "Coordinator emails a morning stock summary to the purchasing team."
+      ],
+      "bottleneck": "Manual SKU matching between two inconsistent warehouse exports every morning creates both repetitive work and risk of mismatched stock counts.",
+      "first_build": "Non-AI fix: add a single SKU mapping table sheet inside the Excel workbook and use lookup formulas (e.g., XLOOKUP or INDEX/MATCH) plus conditional formatting rules to combine both CSV pastes and flag low-stock rows automatically.",
+      "scores": {
+        "value": {
+          "score": 4,
+          "reason": "This workflow runs every morning and informs purchasing decisions, so a mapping sheet could reduce manual matching errors."
+        },
+        "feasibility": {
+          "score": 5,
+          "reason": "Spreadsheet lookup formulas and conditional formatting can handle deterministic SKU mapping without AI or new integrations."
+        },
+        "data": {
+          "score": 4,
+          "reason": "CSV exports already exist from both warehouse systems, even though SKU names differ between files."
+        },
+        "adoption": {
+          "score": 4,
+          "reason": "The coordinator keeps working in the same Excel workbook instead of learning a new tool."
+        },
+        "speed": {
+          "score": 4,
+          "reason": "Depends on collecting sample CSV exports, agreeing on the initial mismatched SKU list, and confirming reorder thresholds."
+        }
+      },
+      "assumptions": [
+        "Both warehouse systems export the same core columns consistently (such as SKU identifier or name and quantity on hand).",
+        "The number of active SKUs is stable enough to maintain in a single mapping table.",
+        "Low-stock thresholds already exist or can be supplied by purchasing."
+      ],
+      "questions": [
+        "Do both warehouse CSV exports keep consistent columns and share any stable code (like barcode or supplier ID) besides item name?",
+        "How often are new SKUs added that would require updating the mapping table?",
+        "Does each warehouse use a separate low-stock threshold or is there one combined reorder level?"
+      ]
+    }
+  },
+  {
+    "id": "accounting-invoice-chasing",
+    "title": "Accounting firm chasing invoices",
+    "problem": "Our small accounting firm sends monthly retainer invoices from our billing software, but staff still download an unpaid-invoice list each week, check the bank feed to see if a client paid by transfer without referencing the invoice number, and write individual reminder emails for partners to approve before sending.",
+    "result": {
+      "status": "ok",
+      "steps": [
+        "Monthly retainer invoices are sent from the billing software.",
+        "Staff download the unpaid-invoice list once per week.",
+        "Staff check the bank feed manually for transfers missing invoice numbers.",
+        "Unpaid accounts are drafted into individual reminder emails.",
+        "Partners review and approve each reminder email before it is sent."
+      ],
+      "bottleneck": "Reconciling unreferenced bank transfers manually before writing reminders slows the weekly follow-up cycle and blocks partners with individual email drafts.",
+      "first_build": "Build a simple weekly review sheet that pairs the unpaid-invoice download with recent bank deposits flagged as 'needs match', drafts standard reminder text per overdue row, and lets partners approve rows in one batch checklist before emails go out.",
+      "scores": {
+        "value": {
+          "score": 4,
+          "reason": "Could help keep weekly cash-collection follow-ups consistent while keeping human approval intact."
+        },
+        "feasibility": {
+          "score": 4,
+          "reason": "Unpaid-invoice downloads can be organized in a review sheet with templates and approval rules, assuming bank deposit details can be exported or copied cleanly."
+        },
+        "data": {
+          "score": 3,
+          "reason": "Unpaid-invoice downloads exist, but missing reference numbers on bank transfers can create ambiguous matches."
+        },
+        "adoption": {
+          "score": 4,
+          "reason": "Preserves the existing partner approval step rather than auto-sending client emails."
+        },
+        "speed": {
+          "score": 4,
+          "reason": "Depends on confirming whether the bank feed can be exported or copied into a sheet, getting sample rows, and agreeing on reminder template wording."
+        }
+      },
+      "assumptions": [
+        "The billing software's unpaid-invoice download can be opened as a spreadsheet or CSV.",
+        "The bank feed can be exported as a CSV or copied cleanly into the weekly review sheet.",
+        "Partners must keep final approval before any reminder email is sent to a client.",
+        "Most reminder emails follow a small set of standard tones based on how overdue the invoice is."
+      ],
+      "questions": [
+        "Can the bank feed be exported as a CSV, and what file format does the billing software's unpaid-invoice download use?",
+        "How do you usually resolve ambiguous bank transfers that lack an invoice number today?",
+        "Do partners edit reminder wording per client relationship or mostly approve standard text?"
+      ]
+    }
+  }
+]
