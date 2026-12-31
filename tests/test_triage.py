@@ -24,6 +24,7 @@ from schema import (  # noqa: E402
 from triage import (  # noqa: E402
     DEFAULT_MODEL_NAME,
     MAX_OUTPUT_TOKENS,
+    RETRY_BACKOFF_SECONDS,
     TriageError,
     _classify_call_error,
     call_gemini,
@@ -189,7 +190,9 @@ def test_retry_once_recovers_from_invalid_json() -> None:
     assert result.status == "ok"
 
 
-def test_retry_once_recovers_from_model_exception() -> None:
+def test_retry_once_recovers_from_model_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr("triage.time.sleep", sleeps.append)
     attempts = 0
 
     def fake_model(prompt: str, api_key: str, model_name: str, timeout: int) -> str:
@@ -202,6 +205,7 @@ def test_retry_once_recovers_from_model_exception() -> None:
     result = run_triage(VALID_PROBLEM, model_caller=fake_model)
 
     assert attempts == 2
+    assert sleeps == [RETRY_BACKOFF_SECONDS]
     assert result.status == "ok"
 
 
@@ -219,20 +223,31 @@ def test_two_invalid_outputs_raise_plain_triage_error() -> None:
     assert attempts == 2
 
 
-def test_two_call_failures_raise_plain_triage_error_without_secret() -> None:
+def test_two_call_failures_raise_plain_triage_error_without_secret(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr("triage.time.sleep", sleeps.append)
     secret_value = "super-secret-value-never-show"
     attempts = 0
 
     def fake_model(prompt: str, api_key: str, model_name: str, timeout: int) -> str:
         nonlocal attempts
         attempts += 1
-        raise RuntimeError(f"boom {secret_value}")
+        raise TimeoutError(f"boom {secret_value} header=Authorization:Bearer")
 
-    with pytest.raises(TriageError, match="failed or timed out after retrying once") as exc_info:
-        run_triage(VALID_PROBLEM, model_caller=fake_model, api_key=secret_value)
+    with caplog.at_level("WARNING", logger="triage"):
+        with pytest.raises(TriageError, match="timed out after retrying once") as exc_info:
+            run_triage(VALID_PROBLEM, model_caller=fake_model, api_key=secret_value)
 
     assert attempts == 2
+    assert sleeps == [RETRY_BACKOFF_SECONDS]
     assert secret_value not in str(exc_info.value)
+    assert secret_value not in caplog.text
+    assert "Authorization" not in caplog.text
+    assert VALID_PROBLEM not in caplog.text
+    assert "exc_type=TimeoutError" in caplog.text
+    assert "status_code=unknown" in caplog.text
 
 
 def test_examples_json_matches_schema_and_bounds() -> None:
@@ -354,14 +369,68 @@ def test_call_gemini_sets_max_output_tokens(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @pytest.mark.parametrize(
+    "status_code,exc_text,expected_attempts,expected_fragment",
+    [
+        (400, "INVALID_ARGUMENT bad request secret-xyz header-abc", 1, "400"),
+        (401, "UNAUTHENTICATED API_KEY_INVALID secret-xyz header-abc", 1, "401/403"),
+        (403, "PERMISSION_DENIED secret-xyz header-abc", 1, "401/403"),
+        (404, "NOT_FOUND model not found secret-xyz header-abc", 1, "404"),
+        (429, "RESOURCE_EXHAUSTED quota exceeded secret-xyz header-abc", 1, "429"),
+        (503, "UNAVAILABLE overloaded secret-xyz header-abc", 2, "503"),
+        (None, "TimeoutError deadline exceeded secret-xyz header-abc", 2, "timed out"),
+    ],
+)
+def test_retry_policy_and_safe_logging_by_error_category(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    status_code: int | None,
+    exc_text: str,
+    expected_attempts: int,
+    expected_fragment: str,
+) -> None:
+    class FakeAPIError(RuntimeError):
+        pass
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("triage.time.sleep", sleeps.append)
+    attempts = 0
+
+    def fake_model(prompt: str, api_key: str, model_name: str, timeout: int) -> str:
+        nonlocal attempts
+        attempts += 1
+        err = TimeoutError(exc_text) if status_code is None else FakeAPIError(exc_text)
+        if status_code is not None:
+            err.code = status_code  # type: ignore[attr-defined]
+        raise err
+
+    with caplog.at_level("WARNING", logger="triage"):
+        with pytest.raises(TriageError, match=expected_fragment) as exc_info:
+            run_triage(VALID_PROBLEM, model_caller=fake_model, api_key="secret-xyz")
+
+    assert attempts == expected_attempts
+    expected_sleeps = [RETRY_BACKOFF_SECONDS] if expected_attempts == 2 else []
+    assert sleeps == expected_sleeps
+    assert "secret-xyz" not in str(exc_info.value)
+    assert "secret-xyz" not in caplog.text
+    assert "header-abc" not in caplog.text
+    assert VALID_PROBLEM not in caplog.text
+    expected_code_log = str(status_code) if status_code is not None else "unknown"
+    assert f"status_code={expected_code_log}" in caplog.text
+    expected_type = "TimeoutError" if status_code is None else "FakeAPIError"
+    assert f"exc_type={expected_type}" in caplog.text
+
+
+@pytest.mark.parametrize(
     "exc,expected_fragment",
     [
         (TimeoutError("deadline"), "timed out"),
+        (RuntimeError("400 INVALID_ARGUMENT secret-xyz"), "400"),
+        (RuntimeError("401 UNAUTHENTICATED secret-xyz"), "401/403"),
         (RuntimeError("403 PERMISSION_DENIED API_KEY_INVALID secret-xyz"), "401/403"),
         (RuntimeError("404 NOT_FOUND model not found"), "404"),
         (RuntimeError("429 RESOURCE_EXHAUSTED quota exceeded"), "429"),
         (RuntimeError("503 UNAVAILABLE overloaded"), "503"),
-        (RuntimeError("unknown boom secret-xyz"), "failed or timed out"),
+        (RuntimeError("unknown boom secret-xyz"), "failed"),
     ],
 )
 def test_classify_call_error_returns_safe_plain_message(

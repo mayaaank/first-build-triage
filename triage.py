@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import re
 import time
 from collections.abc import Callable
 from typing import Any
@@ -17,6 +19,8 @@ from schema import (
     normalize_problem,
     short_input_needs_info,
 )
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL_NAME = "gemini-3.5-flash-lite"
 REQUEST_TIMEOUT_SECONDS = 30
@@ -135,25 +139,66 @@ def _build_retry_prompt(problem: str, error_detail: str) -> str:
     )
 
 
-def _classify_call_error(exc: Exception) -> str:
-    """Map an API/network exception to a plain, secret-free user error message."""
-    if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
-        return "The model request timed out after retrying once. Please try again."
+def _extract_status_code(exc: Exception) -> int | None:
+    """Return a known HTTP status code without exposing raw error text."""
+    for attr in ("code", "status_code"):
+        raw_code = getattr(exc, attr, None)
+        if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+            return raw_code
 
-    status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
     text = f"{type(exc).__name__} {exc}".lower()
+    if "api_key_invalid" in text or "api key not valid" in text or "unauthenticated" in text:
+        return 401
+    if "permission_denied" in text:
+        return 403
+    if "not_found" in text or "model not found" in text:
+        return 404
+    if "resource_exhausted" in text or "rate limit" in text or "quota" in text:
+        return 429
+    if "unavailable" in text or "overloaded" in text:
+        return 503
+    if "invalid_argument" in text:
+        return 400
 
-    if status_code in (401, 403) or "api_key_invalid" in text or "api key not valid" in text or "permission_denied" in text or "unauthenticated" in text:
+    match = re.search(r"\b(400|401|403|404|429|503)\b", text)
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def _is_timeout_error(exc: Exception) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    text = f"{type(exc).__name__} {exc}".lower()
+    return "timeout" in text or "timed out" in text or "deadline_exceeded" in text
+
+
+def _is_retryable_call_error(exc: Exception, status_code: int | None) -> bool:
+    """Retry only 503 and timeout errors; fail immediately on 400/401/403/404/429."""
+    if status_code in (400, 401, 403, 404, 429):
+        return False
+    if status_code == 503 or _is_timeout_error(exc):
+        return True
+    return False
+
+
+def _classify_call_error(exc: Exception, status_code: int | None = None) -> str:
+    """Map an API/network exception to a plain, secret-free user error message."""
+    code = status_code if status_code is not None else _extract_status_code(exc)
+
+    if code == 400:
+        return "The request was rejected by the Gemini API (400). Check the input or model configuration."
+    if code in (401, 403):
         return "The server's Gemini API key was rejected (401/403). Check GEMINI_API_KEY in deployment secrets."
-    if status_code == 404 or "not_found" in text or "model not found" in text:
+    if code == 404:
         return "The configured Gemini model was not found (404). Check MODEL_NAME in deployment secrets."
-    if status_code == 429 or "resource_exhausted" in text or "rate limit" in text or "quota" in text:
+    if code == 429:
         return "The Gemini API rate limit or quota was reached (429). Please try again later."
-    if status_code == 503 or "unavailable" in text or "overloaded" in text:
+    if code == 503:
         return "The Gemini model is temporarily overloaded (503). Please try again in a moment."
-    if "timed out" in text or "timeout" in text or "deadline_exceeded" in text:
+    if _is_timeout_error(exc):
         return "The model request timed out after retrying once. Please try again."
-    return "The model request failed or timed out after retrying once. Please try again."
+    return "The model request failed. Please try again."
 
 
 def run_triage_with_raw(
@@ -168,7 +213,7 @@ def run_triage_with_raw(
 
     Returns (validated_result, raw_model_text_or_None, attempts_used).
     Raises InputTooLongError if trimmed input exceeds MAX_PROBLEM_LEN.
-    Raises TriageError if config is missing or both model attempts fail.
+    Raises TriageError if config is missing or attempts fail.
     """
     cleaned = normalize_problem(problem)
     if len(cleaned) < MIN_PROBLEM_LEN:
@@ -187,6 +232,7 @@ def run_triage_with_raw(
     prompt = f"Business problem:\n{cleaned}"
     last_validation_note: str | None = None
     last_call_error: Exception | None = None
+    last_status_code: int | None = None
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
@@ -199,20 +245,29 @@ def run_triage_with_raw(
                 for err in exc.errors()[:4]
             )
             last_call_error = None
+            last_status_code = None
             prompt = _build_retry_prompt(cleaned, last_validation_note)
         except Exception as exc:
+            status_code = _extract_status_code(exc)
+            retryable = _is_retryable_call_error(exc, status_code)
+            logger.warning(
+                "Gemini call failed: exc_type=%s status_code=%s",
+                type(exc).__name__,
+                status_code if status_code is not None else "unknown",
+            )
             last_validation_note = "call_failed"
             last_call_error = exc
+            last_status_code = status_code
+            if not retryable:
+                break
             prompt = f"Business problem:\n{cleaned}"
-            if attempt < MAX_ATTEMPTS and model_caller is None:
+            if attempt < MAX_ATTEMPTS:
                 time.sleep(RETRY_BACKOFF_SECONDS)
 
     if last_validation_note == "call_failed":
         if last_call_error is not None:
-            raise TriageError(_classify_call_error(last_call_error))
-        raise TriageError(
-            "The model request failed or timed out after retrying once. Please try again."
-        )
+            raise TriageError(_classify_call_error(last_call_error, last_status_code))
+        raise TriageError("The model request failed. Please try again.")
     raise TriageError(
         "The model returned invalid output after retrying once. Please try again."
     )
