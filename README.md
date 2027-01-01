@@ -2,7 +2,7 @@
 
 > **Independent demo, not a Ubisar product. Do not paste confidential information.**
 >
-> **Status:** This tool has **only been tested on made-up examples**. It has not yet been tested on real workflows from external users.
+> **Status:** The evaluations documented here use made-up workflows.
 
 A small Streamlit + Gemini prototype that turns one messy, repetitive business problem into a draft **first-build recommendation** for a human to review in about two minutes. A recommended first build may be a **non-AI fix** (shared tracker, checklist, template, or spreadsheet formula) whenever AI is not needed.
 
@@ -99,20 +99,22 @@ python eval_live.py
 
 ## Testing Status
 
-This tool has **only been tested on made-up examples**:
-
 - **Mocked unit tests (`pytest -v`):** 42/42 passing (input bounds, cross-field schema validation, retry policies for `400`/`401`/`403`/`404`/`429`/`503`/timeout, status/type-only logging, quota caps, `max_output_tokens`, `examples.json`).
-- **Live evaluation (`eval_live.py`):** 12 calls across 4 made-up problems (clinic missed appointments + the 3 saved examples) → **11/12** passed schema validation (1 transient `503 UNAVAILABLE`). All 11 completed outputs had zero durations/`"immediately"` and dependency-based `speed` reasons; **0** used `"eliminates"`, **4/11** still used unhedged `"Reduces..."`.
+- **Earlier-prompt live evaluation (`eval_live.py`):** 12 calls across 4 made-up problems (clinic missed appointments + the 3 saved examples) → **11/12** passed schema validation (1 transient `503 UNAVAILABLE`). All 11 completed outputs had zero durations/`"immediately"` and dependency-based `speed` reasons; **0** used `"eliminates"`, **4/11** still used unhedged `"Reduces..."`.
 - **Vague live input check:** *"Our team's work is very slow and messy and we want to use AI to make everything better."* (87 chars) returned `needs_info` with 3 clarifying questions.
 - **Deployed Streamlit check:** Confirmed banner, saved examples (no model call), live `needs_info` output, and session quota display (`4 / 5` remaining).
-- **Real user workflows:** **Not tested yet.**
+- **Seven-output evaluation with a reverted rule:** This evaluation used a stricter collection rule that has since been reverted. It ran a stand-in marketing scenario three times and the clinic and three saved-example inputs once each. All seven outputs passed schema validation. One marketing run still proposed a reporting sheet without explaining how to reduce manual collection.
+- **Current-prompt spot check:** The clinic input and the same stand-in weekly reporting input both passed schema validation. The clinic draft focused on replacing sticky-note handoffs. The reporting draft offered a template or automated import and raised the unverified export or integration dependency in its assumptions and questions.
 
 ---
 
 ## Known Limits
 
-- **Only tested on made-up examples:** Real business descriptions are messier and have not been validated yet.
-- **It does not know whether a printed list can be exported:** For example, when a problem says a team *prints* a list from a booking calendar, the tool cannot verify what that system supports. Even with prompt rules telling it not to assume exports/imports/integrations, it can still mention exporting in steps, assumptions, or questions (observed in 2 of the 3 made-up clinic eval runs).
+- **Limited workflow validation:** The documented checks use made-up inputs and evaluate model responses. Real-world time savings remain unmeasured.
+- **No automatic syncing:** The tool suggests first builds as text drafts; it does not connect to or sync data between external apps.
+- **Manual collection can remain the bottleneck:** The current prompt asks the model to address collection and consider a dashboard or connector before suggesting another manual spreadsheet. A draft can still propose a template without explaining how it would reduce manual work. The prompt asks the model to put connection dependencies in `assumptions` and ask about support in `questions`. The tool cannot verify connector support.
+- **Data intake can be unclear:** A first build may propose an automated import before connector support is confirmed, or omit how existing data would get into a new tracker.
+- **It does not know whether a printed list can be exported:** For example, when a problem says a team *prints* a list from a booking calendar, the tool cannot verify what that system supports. Even with prompt rules telling it not to assume exports/imports/integrations, it can still mention exporting in steps, assumptions, or questions (observed in 2 of the 3 made-up clinic runs with an earlier prompt).
 - **Schema validation is not fact-checking:** Pydantic checks structure and cross-field rules, not factual grounding. Unhedged phrasing (such as `"Reduces..."` instead of `"Could reduce..."`) and inferred assumptions can still appear — a human must review every output.
 - **In-memory rate limits:** Caps (`5` live calls/session, `10s` cooldown, `30` calls/hour global, `max_output_tokens=1024`) reset when Streamlit Community Cloud sleeps or restarts the container, and a new private tab resets the per-session count. Set a provider-side quota or budget cap on the API key as the hard limit.
 - **Upstream outages:** `gemini-3.5-flash-lite` occasionally returns `503 UNAVAILABLE`. The tool retries `503` and timeouts once after `1.5s`, and fails immediately on `400`, `401`, `403`, `404`, and `429`. Logs record only exception type and status code — never keys, headers, or user input.
