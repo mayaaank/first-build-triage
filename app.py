@@ -30,38 +30,16 @@ GLOBAL_WINDOW_SECONDS = 3600
 
 SCORE_DIMENSIONS = ("value", "feasibility", "data", "adoption", "speed")
 
-ANIMATION_CSS = """
+CARD_CSS = """
 <style>
-@keyframes fbt-fade-up {
-  from {
-    opacity: 0;
-    transform: translateY(10px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-@keyframes fbt-gold-sweep {
-  0% { background-position: 0% 50%; }
-  50% { background-position: 100% 50%; }
-  100% { background-position: 0% 50%; }
-}
-
 .fbt-eyebrow {
   font-family: "JetBrains Mono", monospace;
   font-size: 0.72rem;
   font-weight: 500;
   letter-spacing: 0.14em;
   text-transform: uppercase;
-  background: linear-gradient(90deg, #826810, #C9A227, #826810);
-  background-size: 200% auto;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
+  color: #826810;
   margin-bottom: 0.25rem;
-  animation: fbt-fade-up 0.55s ease-out both, fbt-gold-sweep 6s ease-in-out infinite;
 }
 
 .fbt-subtitle {
@@ -70,33 +48,6 @@ ANIMATION_CSS = """
   line-height: 1.55;
   margin-top: -0.35rem;
   margin-bottom: 1.1rem;
-  animation: fbt-fade-up 0.65s ease-out 0.12s both;
-}
-
-[data-testid="stHeadingWithActionElements"] h1 {
-  animation: fbt-fade-up 0.6s ease-out 0.05s both;
-}
-
-[data-testid="stVerticalBlockBorderWrapper"],
-[data-testid="stMetric"],
-[data-testid="stAlertContainer"] {
-  animation: fbt-fade-up 0.5s ease-out 0.1s both;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .fbt-eyebrow,
-  .fbt-subtitle,
-  .fbt-card,
-  .fbt-card-svg,
-  [data-testid="stHeadingWithActionElements"] h1,
-  [data-testid="stVerticalBlockBorderWrapper"],
-  [data-testid="stMetric"],
-  [data-testid="stAlertContainer"] {
-    animation: none !important;
-    transition: none !important;
-    opacity: 1 !important;
-    transform: none !important;
-  }
 }
 
 .fbt-grid {
@@ -117,13 +68,10 @@ ANIMATION_CSS = """
   border: 1px solid #E2DDD4;
   border-radius: 0.65rem;
   padding: 0.95rem 0.95rem 0.9rem 0.95rem;
-  transition: border-color 0.25s ease, transform 0.25s ease, background-color 0.25s ease;
-  animation: fbt-fade-up 0.55s ease-out 0.14s both;
 }
 
 .fbt-card:hover {
   border-color: #C9A227;
-  transform: translateY(-2px);
 }
 
 .fbt-card-active {
@@ -249,9 +197,9 @@ def render_workflow_cards(active_id: str | None) -> None:
     st.html("".join(parts))
 
 
-def inject_animations() -> None:
-    """Apply subtle CSS entrance and eyebrow sweep animations (no JS)."""
-    st.markdown(ANIMATION_CSS, unsafe_allow_html=True)
+def inject_card_styles() -> None:
+    """Apply static CSS styling for the header and wireframe SVG example cards."""
+    st.markdown(CARD_CSS, unsafe_allow_html=True)
 
 
 @st.cache_data
@@ -376,7 +324,7 @@ def render_result(result: TriageResult, *, source_label: str) -> None:
 
 def main() -> None:
     st.set_page_config(page_title="First-Build Triage Tool", layout="centered")
-    inject_animations()
+    inject_card_styles()
     st.markdown(
         '<div class="fbt-eyebrow">Workflow Triage &middot; Draft Review</div>',
         unsafe_allow_html=True,
